@@ -40,8 +40,9 @@ on:
         required: false
         default: _site
 
-# Serial deploy via turnstyle (waits). Do not use workflow concurrency —
-# GitHub cancels older pending runs in a concurrency group.
+# Two-stage pipeline: one run builds while the previous one deploys. Each stage
+# is a job-level concurrency group, so a waiting run holds no runner.
+# Keep `queue: max`: the default (`single`) cancels older pending runs.
 
 permissions:
   contents: read
@@ -53,16 +54,19 @@ jobs:
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    # Wait (turnstyle) + export can stack under PR bursts; prefer waiting
-    # before build so the budget is not spent idle after a finished delta.
     timeout-minutes: 90
+    # Each build merges into the previous run's Pages artifact, so fetch, merge
+    # and upload must not overlap between runs.
+    concurrency:
+      group: api-docs-pages-build
+      queue: max
     permissions:
       contents: read
       pull-requests: read
       actions: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
 
@@ -77,7 +81,7 @@ jobs:
           "${{ github.event.repository.default_branch }}:refs/remotes/origin/${{ github.event.repository.default_branch }}"
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Setup (caller)
         if: inputs.setup-command != ''
@@ -122,27 +126,15 @@ jobs:
       - name: Checkout fastAPI-docs-pages helpers
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: dytsou/fastAPI-docs-pages
-          # Check out helpers at main, which tracks the same release as this
-          # reusable workflow. github.workflow_sha resolves to the caller's
-          # SHA in a cross-repo reusable workflow call and does not exist here.
-          ref: main
+          # The job context points at this workflow's own commit, so a caller's
+          # pin covers the helpers too. github.workflow_sha is the caller's SHA.
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           path: .api-docs-pages-src
           sparse-checkout: |
             assemble
             build-site
           sparse-checkout-cone-mode: true
-
-      # Wait on other runs of this caller workflow (no queue-name). A custom
-      # queue-name only matches runs whose title/name contains that substring,
-      # which typical callers omit — leaving the wait a no-op.
-      - name: Wait for Pages deploy queue
-        uses: softprops/turnstyle@ec9869921df7799d5afea364f4026770f3760342 # v3.3.5
-        with:
-          poll-interval-seconds: 20
-          same-branch-only: false
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
 
       - name: Fetch prior Pages artifact base
         id: base
@@ -226,7 +218,7 @@ jobs:
           fi
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
         with:
           path: ${{ inputs.pages-out }}
           # Default retention is 1 day; keep a merge base available longer.
@@ -238,6 +230,10 @@ jobs:
     if: needs.build.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # First in, first out: deploys go live in the order their builds merged.
+    concurrency:
+      group: api-docs-pages-deploy
+      queue: max
     permissions:
       pages: write
       id-token: write
@@ -247,7 +243,7 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
 
@@ -271,12 +267,20 @@ jobs:
       pull-requests: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
 
+      - name: Checkout fastAPI-docs-pages helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .api-docs-pages-src
+          sparse-checkout: upsert-pr-body
+
       - name: Append or update API docs links at end of PR body
-        uses: dytsou/fastAPI-docs-pages/upsert-pr-body@v1
+        uses: ./.api-docs-pages-src/upsert-pr-body
         with:
           owner: ${{ github.repository_owner }}
           repo: ${{ github.event.repository.name }}
@@ -299,12 +303,20 @@ jobs:
       contents: read
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
 
+      - name: Checkout fastAPI-docs-pages helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .api-docs-pages-src
+          sparse-checkout: upsert-deployments
+
       - name: Upsert deployments for this ref
-        uses: dytsou/fastAPI-docs-pages/upsert-deployments@v1
+        uses: ./.api-docs-pages-src/upsert-deployments
         with:
           owner: ${{ github.repository_owner }}
           repo: ${{ github.event.repository.name }}

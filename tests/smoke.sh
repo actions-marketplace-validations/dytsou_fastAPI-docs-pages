@@ -195,6 +195,87 @@ set -e
   exit 1
 }
 
+# --- assemble/fetch_pages_base.sh artifact listing (stubbed gh) ---
+# Padded so accumulated pages exceed Linux's 128 KiB per-argument limit.
+list_stub="$tmpdir/list-stub"
+mkdir -p "$list_stub"
+cat >"$list_stub/gh" <<'STUB'
+#!/usr/bin/env bash
+case "$2" in
+  */artifacts/*/zip) echo "$2" >"$ZIP_LOG"; cat "$ZIP_FIXTURE"; exit ;;
+esac
+page="${2##*page=}"
+first=$(((page - 1) * 100))
+last=$((page * 100 < TOTAL ? page * 100 : TOTAL))
+# Newest first, like the API: id 1000 is the newest.
+jq -nc --argjson first "$first" --argjson last "$last" '
+  [range($first; $last) | {
+    id: (1000 - .), name: "github-pages", expired: false,
+    created_at: (1800000000 - . | todate), workflow_run: {id: (5000 - .)},
+    pad: ("x" * 1500)
+  }]'
+STUB
+chmod +x "$list_stub/gh"
+for total in 0 16 116 216; do
+  listed="$tmpdir/listed-$total"
+  zip_log="$tmpdir/zip-$total.log"
+  : >"$zip_log"
+  set +e
+  # Empty stdin, as on a CI runner. Run 5000 is the current run, so id 999 wins.
+  PATH="$list_stub:$PATH" TOTAL="$total" ZIP_FIXTURE="$zip_path" ZIP_LOG="$zip_log" \
+    "$fetch" --repo o/r --out "$listed" --exclude-run-id 5000 </dev/null >/dev/null 2>&1
+  list_rc=$?
+  set -e
+  want_rc=0
+  [[ "$total" -eq 0 ]] && want_rc=3
+  [[ "$list_rc" -eq "$want_rc" ]] || {
+    echo "error: $total artifacts: expected exit $want_rc, got $list_rc" >&2
+    exit 1
+  }
+  if [[ "$total" -gt 0 ]]; then
+    [[ "$(cat "$zip_log")" == "repos/o/r/actions/artifacts/999/zip" ]]
+    assert_file_eq "$listed/docs/index.html" "main-base"
+  fi
+done
+
+# --- upsert.sh stale-ref sweep (stubbed gh) ---
+# Orphaned refs (no branch/tag) are purged even when the event ref is unrelated;
+# live branches, tags, protected refs and unfinished deployments are kept.
+stub="$tmpdir/stub-bin"
+mkdir -p "$stub"
+cat >"$stub/gh" <<'STUB'
+#!/usr/bin/env bash
+echo "gh $*" >>"$GH_LOG"
+case "$*" in
+  *"/deployments?"*) cat "$FIXTURE" ;;
+  *"/deployments/8/statuses?"*) echo in_progress ;;
+  *"/statuses?"*) echo success ;;
+  *"/branches?"*) printf 'main\nfix/live\n' ;;
+  *"/tags?"*) printf 'v1.0.0\n' ;;
+esac
+STUB
+chmod +x "$stub/gh"
+sweep_fixture="$tmpdir/sweep.json"
+cat >"$sweep_fixture" <<'JSON'
+[
+ {"id":1,"ref":"main","environment":"github-pages"},
+ {"id":2,"ref":"main","environment":"github-pages"},
+ {"id":3,"ref":"feat/ai-usage","environment":"github-pages"},
+ {"id":4,"ref":"fix/live","environment":"github-pages"},
+ {"id":5,"ref":"fix/live","environment":"github-pages"},
+ {"id":6,"ref":"v1.0.0","environment":"github-pages"},
+ {"id":7,"ref":"feat/gone","environment":"github-pages"},
+ {"id":8,"ref":"feat/deploying","environment":"github-pages"}
+]
+JSON
+export GH_LOG="$tmpdir/gh.log" FIXTURE="$sweep_fixture"
+: >"$GH_LOG"
+PATH="$stub:$PATH" "$root/upsert-deployments/upsert.sh" \
+  --owner o --repo r --ref feat/ai-usage --mode purge --protect-ref main >/dev/null
+deleted="$(grep -- '-X DELETE' "$GH_LOG" | sed -E 's#.*/deployments/([0-9]+)$#\1#' | sort -n | tr '\n' ' ')"
+[[ "$deleted" == "3 7 " ]] || { echo "error: sweep deleted '$deleted', want '3 7 '" >&2; exit 1; }
+unset GH_LOG FIXTURE
+
 # --- assemble.sh mode validation ---
 assemble="$root/assemble/assemble.sh"
 chmod +x "$assemble"
@@ -206,5 +287,17 @@ if "$assemble" --out "$tmpdir/bad-pr" --repo owner/name --export-command 'true' 
   echo "error: assemble --mode pr should require --pr" >&2
   exit 1
 fi
+
+# --- publish.yml runs its helpers from its own commit, so caller pins hold ---
+publish="$root/.github/workflows/publish.yml"
+if grep -nE 'dytsou/fastAPI-docs-pages|ref: (main|v[0-9])' "$publish"; then
+  echo "error: publish.yml must not use a floating ref for its own helpers" >&2
+  exit 1
+fi
+[[ "$(grep -cF 'ref: ${{ job.workflow_sha }}' "$publish")" -eq 3 ]]
+
+# --- publish.yml queues runs; without queue: max GitHub cancels pending ones ---
+[[ "$(grep -cE '^ +group: api-docs-pages-(build|deploy)$' "$publish")" -eq 2 ]]
+[[ "$(grep -cE '^ +queue: max$' "$publish")" -eq 2 ]]
 
 echo "smoke ok"
